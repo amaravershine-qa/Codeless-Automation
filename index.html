@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Test Automation</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #ffffff; --text: #1c1f24; --muted: #6a7280; --border: #dfe3e8;
+    --accent: #2563eb; --accent-text: #ffffff; --pass: #15803d; --fail: #b91c1c; --run: #b45309;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14161a; --card: #1d2026; --text: #e8eaee; --muted: #9aa3b2; --border: #30343c;
+      --accent: #3b82f6; --accent-text: #ffffff; --pass: #4ade80; --fail: #f87171; --run: #fbbf24;
+      color-scheme: dark;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 system-ui, sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 32px 20px 64px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 24px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 18px; margin-bottom: 16px; }
+  label { display: block; font-weight: 600; font-size: 13px; margin: 0 0 4px; }
+  input, textarea { width: 100%; padding: 9px 11px; border: 1px solid var(--border); border-radius: 7px;
+    background: var(--bg); color: var(--text); font: inherit; }
+  textarea { min-height: 150px; resize: vertical; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13.5px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; }
+  @media (max-width: 600px) { .grid { grid-template-columns: 1fr; } }
+  button { font: inherit; font-weight: 600; border-radius: 7px; padding: 9px 16px; cursor: pointer; border: 1px solid transparent; }
+  .primary { background: var(--accent); color: var(--accent-text); }
+  .primary:disabled { opacity: .55; cursor: not-allowed; }
+  .ghost { background: transparent; color: var(--muted); border-color: var(--border); }
+  .row { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 12px; }
+  .hint { color: var(--muted); font-size: 13px; }
+  .tc-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+  .tc-head h3 { margin: 0; font-size: 16px; }
+  .meta { color: var(--muted); font-size: 13px; word-break: break-all; }
+  .actions { display: flex; gap: 8px; flex-shrink: 0; }
+  ol { list-style: none; padding: 0; margin: 14px 0 0; }
+  li { display: flex; gap: 10px; padding: 7px 0; border-top: 1px solid var(--border); }
+  .ico { width: 20px; text-align: center; flex-shrink: 0; font-weight: 700; }
+  .s-passed .ico { color: var(--pass); } .s-failed .ico { color: var(--fail); }
+  .s-running .ico { color: var(--run); } .s-pending .ico, .s-skipped .ico { color: var(--muted); }
+  .spin { display: inline-block; animation: spin 1s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .msg { font-size: 12.5px; color: var(--muted); margin-top: 2px; word-break: break-word; }
+  .s-failed .msg { color: var(--fail); }
+  .badge { display: inline-block; font-size: 12px; font-weight: 700; padding: 2px 9px; border-radius: 99px;
+    border: 1px solid var(--border); margin-left: 8px; vertical-align: middle; }
+  .b-passed { color: var(--pass); } .b-failed, .b-error { color: var(--fail); } .b-running { color: var(--run); }
+  .empty { text-align: center; color: var(--muted); padding: 28px; }
+  a { color: var(--accent); }
+  details.card summary { cursor: pointer; font-weight: 600; }
+  details.card[open] summary { margin-bottom: 12px; }
+  .ok { color: var(--pass); } .warn { color: var(--run); }
+</style>
+</head>
+<body>
+<main>
+  <h1>AI Test Automation</h1>
+  <p class="sub">Write steps in plain English. No XPath, IDs or selectors needed.</p>
+
+  <details class="card" id="settings">
+    <summary>OpenAI settings <span class="hint" id="keystatus"></span></summary>
+    <div class="grid">
+      <div><label for="apikey">API key</label>
+        <input id="apikey" type="password" placeholder="sk-…" autocomplete="off"></div>
+      <div><label for="model">Model</label>
+        <input id="model" placeholder="gpt-4o"></div>
+    </div>
+    <div class="row"><span class="hint">Saved once on this computer. You will not be asked again.</span>
+      <button class="primary" id="savecfg">Save settings</button></div>
+  </details>
+
+  <section class="card">
+    <label for="name">Test case name (optional)</label>
+    <input id="name" placeholder="e.g. Registration flow">
+    <label for="prompts">Prompts (one step per line)</label>
+    <textarea id="prompts" placeholder="Enter John in the first name field&#10;Check the terms checkbox&#10;Click on the Submit button&#10;Wait till the page is loaded&#10;Verify the text Registration successful is present"></textarea>
+    <div class="row">
+      <span class="hint">Tip: you can start with a step like “Open https://example.com”.</span>
+      <button class="primary" id="create">Create a test case</button>
+    </div>
+  </section>
+
+  <h2 style="font-size:17px;margin:26px 0 12px">Test cases</h2>
+  <div id="list"></div>
+</main>
+
+<script>
+  const $ = s => document.querySelector(s);
+  const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const ICON = { pending: '○', running: '<span class="spin">◔</span>', passed: '✓', failed: '✕', skipped: '–' };
+  const BADGE = { running: 'Running in Chromium…', passed: 'Passed', failed: 'Failed', error: 'Error' };
+  let tests = [];
+  const runs = {};            // test id -> latest run data
+
+  async function api(path, opts = {}) {
+    const r = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...opts });
+    if (!r.ok) {
+      const d = await r.json().catch(() => ({}));
+      throw new Error(d.detail || r.statusText);
+    }
+    return r.json();
+  }
+
+  function render() {
+    if (!tests.length) {
+      $('#list').innerHTML = '<div class="card empty">No test cases yet. Enter prompts above and click “Create a test case”.</div>';
+      return;
+    }
+    $('#list').innerHTML = tests.map(t => {
+      const run = runs[t.id];
+      const running = run && run.status === 'running';
+      const steps = t.steps.map((p, i) => {
+        const st = run?.steps?.[i] || { status: 'pending' };
+        const shot = st.screenshot ? ` <a href="${st.screenshot}" target="_blank">screenshot</a>` : '';
+        return `<li class="s-${st.status}"><span class="ico">${ICON[st.status]}</span>
+          <div><div>${i + 1}. ${esc(p)}</div>${st.message ? `<div class="msg">${esc(st.message)}${shot}</div>` : ''}</div></li>`;
+      }).join('');
+      const badge = run ? `<span class="badge b-${run.status}">${BADGE[run.status]}</span>` : '';
+      const err = run?.error ? `<div class="msg" style="color:var(--fail)">${esc(run.error)}</div>` : '';
+      return `<article class="card">
+        <div class="tc-head">
+          <div><h3>${esc(t.name)}${badge}</h3>
+            <div class="meta">${t.steps.length} step${t.steps.length > 1 ? 's' : ''}${t.url ? ' · ' + esc(t.url) : ''}</div></div>
+          <div class="actions">
+            <button class="primary" data-run="${t.id}" ${running ? 'disabled' : ''}>${running ? 'Running…' : '▶ Run'}</button>
+            <button class="ghost" data-del="${t.id}" ${running ? 'disabled' : ''}>Delete</button>
+          </div>
+        </div>${err}<ol>${steps}</ol></article>`;
+    }).join('');
+  }
+
+  async function load() { tests = await api('/api/tests'); render(); }
+
+  async function createTest() {
+    const btn = $('#create');
+    btn.disabled = true;
+    try {
+      await api('/api/tests', { method: 'POST', body: JSON.stringify({
+        name: $('#name').value, prompts: $('#prompts').value }) });
+      $('#name').value = ''; $('#prompts').value = '';
+      await load();
+    } catch (e) { alert(e.message); }
+    btn.disabled = false;
+  }
+
+  async function runTest(id) {
+    try {
+      const { run_id } = await api(`/api/tests/${id}/run`, { method: 'POST' });
+      const t = tests.find(x => x.id === id);
+      runs[id] = { status: 'running', steps: t.steps.map(() => ({ status: 'pending' })) };
+      render();
+      while (true) {
+        await sleep(700);
+        runs[id] = await api(`/api/runs/${run_id}`);
+        render();
+        if (runs[id].status !== 'running') break;
+      }
+    } catch (e) { alert(e.message); }
+  }
+
+  async function loadSettings(first) {
+    const s = await api('/api/settings');
+    $('#model').value = s.model;
+    $('#keystatus').innerHTML = s.api_key_set
+      ? `<span class="ok">· API key saved (${esc(s.api_key_hint)})</span>`
+      : '<span class="warn">· API key required</span>';
+    $('#apikey').placeholder = s.api_key_set ? 'Saved. Enter a new key to replace it' : 'sk-…';
+    if (first) $('#settings').open = !s.api_key_set;
+  }
+
+  $('#savecfg').onclick = async () => {
+    const btn = $('#savecfg'); btn.disabled = true;
+    try {
+      const s = await api('/api/settings', { method: 'POST', body: JSON.stringify({
+        api_key: $('#apikey').value, model: $('#model').value }) });
+      $('#apikey').value = '';
+      if (s.warning) alert(s.warning);
+      await loadSettings(false);
+      if (s.api_key_set) $('#settings').open = false;
+    } catch (e) { alert(e.message); }
+    btn.disabled = false;
+  };
+
+  $('#create').onclick = createTest;
+  $('#list').onclick = async e => {
+    const run = e.target.closest('[data-run]'), del = e.target.closest('[data-del]');
+    if (run) runTest(run.dataset.run);
+    if (del && confirm('Delete this test case?')) {
+      await api(`/api/tests/${del.dataset.del}`, { method: 'DELETE' });
+      delete runs[del.dataset.del];
+      load();
+    }
+  };
+  load();
+  loadSettings(true);
+</script>
+</body>
+</html>

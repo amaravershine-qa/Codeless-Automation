@@ -1,0 +1,24 @@
+[
+  {
+    "id": "69cd5e1a",
+    "name": "Facebook flow",
+    "url": "",
+    "steps": [
+      "Launch the URL https://www.facebook.com",
+      "Wait till the page load completes",
+      "Verify that Forgotten password button is visible in the landing page",
+      "Click on the Forgotten Password button",
+      "Verify that Find your account text is visible in the landing page"
+    ]
+  },
+  {
+    "id": "bdd096d5",
+    "name": "Google Search Flow",
+    "url": "",
+    "steps": [
+      "Launch the URL https://www.google.com",
+      "Enter text Incture Technologies in the search box",
+      "Press Enter"
+    ]
+  }
+]
