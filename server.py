@@ -33,6 +33,7 @@ from ai_automation import ARTIFACTS, Agent, normalize_url
 
 BASE = Path(__file__).resolve().parent
 DB = BASE / "tests.json"
+SUITES_DB = BASE / "suites.json"
 app = FastAPI()
 
 
@@ -81,6 +82,7 @@ async def guard(request: Request, call_next):
     resp.headers["Cache-Control"] = "no-store"
     return resp
 runs: dict[str, dict] = {}
+run_lock = threading.Lock()
 
 
 def load() -> list[dict]:
@@ -91,10 +93,23 @@ def save(tests: list[dict]) -> None:
     DB.write_text(json.dumps(tests, indent=2))
 
 
+def load_suites() -> list[dict]:
+    return json.loads(SUITES_DB.read_text()) if SUITES_DB.exists() else []
+
+
+def save_suites(suites: list[dict]) -> None:
+    SUITES_DB.write_text(json.dumps(suites, indent=2))
+
+
 class TestIn(BaseModel):
     name: str = ""
     url: str = ""
     prompts: str
+
+
+class SuiteIn(BaseModel):
+    name: str = ""
+    test_ids: list[str]
 
 
 def parse_prompts(text: str) -> list[str]:
@@ -138,7 +153,37 @@ def create_test(body: TestIn):
 @app.delete("/api/tests/{tid}")
 def delete_test(tid: str):
     save([t for t in load() if t["id"] != tid])
+    suites = load_suites()
+    if suites:
+        for suite in suites:
+            suite["test_ids"] = [test_id for test_id in suite["test_ids"] if test_id != tid]
+        save_suites(suites)
     return {"ok": True}
+
+
+@app.get("/api/suites")
+def list_suites():
+    return load_suites()
+
+
+@app.post("/api/suites")
+def create_suite(body: SuiteIn):
+    test_ids = list(dict.fromkeys(body.test_ids))
+    if not test_ids:
+        raise HTTPException(400, "Select at least one test case for the regression suite.")
+    existing = {test["id"] for test in load()}
+    missing = [test_id for test_id in test_ids if test_id not in existing]
+    if missing:
+        raise HTTPException(400, f"Unknown test case IDs: {', '.join(missing)}")
+    suites = load_suites()
+    suite = {
+        "id": uuid.uuid4().hex[:8],
+        "name": body.name.strip() or f"Regression suite {len(suites) + 1}",
+        "test_ids": test_ids,
+    }
+    suites.append(suite)
+    save_suites(suites)
+    return suite
 
 
 # ------------------------------------------------------------------ settings
@@ -209,6 +254,31 @@ async def execute(rid: str, test: dict) -> None:
         run["error"] = f"{type(ex).__name__}: {ex}"
 
 
+def start_runs(test_cases: list[dict]) -> dict[str, str]:
+    with run_lock:
+        active = {run["test_id"] for run in runs.values() if run["status"] == "running"}
+        conflicts = [test["name"] for test in test_cases if test["id"] in active]
+        if conflicts:
+            raise HTTPException(409, f"Already running: {', '.join(conflicts)}")
+
+        run_ids = {}
+        workers = []
+        for test in test_cases:
+            rid = uuid.uuid4().hex[:8]
+            run_ids[test["id"]] = rid
+            runs[rid] = {
+                "test_id": test["id"], "status": "running", "error": None,
+                "steps": [{"status": "pending", "message": "", "screenshot": None}
+                          for _ in test["steps"]],
+            }
+            workers.append(threading.Thread(
+                target=lambda run_id=rid, case=test: asyncio.run(execute(run_id, case)),
+                daemon=True))
+    for worker in workers:
+        worker.start()
+    return run_ids
+
+
 @app.post("/api/tests/{tid}/run")
 def run_test(tid: str):
     test = next((t for t in load() if t["id"] == tid), None)
@@ -216,16 +286,22 @@ def run_test(tid: str):
         raise HTTPException(404, "Test case not found")
     if not settings.api_key():
         raise HTTPException(400, "Add your OpenAI API key in Settings first.")
-    if any(r["test_id"] == tid and r["status"] == "running" for r in runs.values()):
-        raise HTTPException(409, "This test case is already running")
-    rid = uuid.uuid4().hex[:8]
-    runs[rid] = {
-        "test_id": tid, "status": "running", "error": None,
-        "steps": [{"status": "pending", "message": "", "screenshot": None} for _ in test["steps"]],
-    }
-    # Own thread + own event loop: keeps Playwright independent of the web server's loop
-    threading.Thread(target=lambda: asyncio.run(execute(rid, test)), daemon=True).start()
-    return {"run_id": rid}
+    return {"run_id": start_runs([test])[tid]}
+
+
+@app.post("/api/suites/{sid}/run")
+def run_suite(sid: str):
+    suite = next((item for item in load_suites() if item["id"] == sid), None)
+    if not suite:
+        raise HTTPException(404, "Regression suite not found")
+    if not settings.api_key():
+        raise HTTPException(400, "Add your OpenAI API key in Settings first.")
+    tests = {test["id"]: test for test in load()}
+    missing = [test_id for test_id in suite["test_ids"] if test_id not in tests]
+    if missing:
+        raise HTTPException(409, "Suite contains test cases that no longer exist.")
+    test_cases = [tests[test_id] for test_id in suite["test_ids"]]
+    return {"runs": start_runs(test_cases)}
 
 
 @app.get("/api/runs/{rid}")

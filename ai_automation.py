@@ -275,7 +275,8 @@ async def pick(target, action, cands):
     t = tokens(target)
     if t:
         exact = [e for e in cands if tokens(e["text"]) == t or tokens(e["label"]) == t
-                 or tokens(e["placeholder"]) == t or tokens(e["aria"]) == t]
+                 or tokens(e["placeholder"]) == t or tokens(e["aria"]) == t
+                 or tokens(e["name"]) == t or tokens(e["domid"]) == t]
         if len(exact) == 1:
             return exact[0]
     # LLM path

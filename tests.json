@@ -1,24 +1,24 @@
 [
   {
-    "id": "69cd5e1a",
-    "name": "Facebook flow",
+    "id": "76601500",
+    "name": "Facebook Sign Up Flow",
     "url": "",
     "steps": [
       "Launch the URL https://www.facebook.com",
-      "Wait till the page load completes",
-      "Verify that Forgotten password button is visible in the landing page",
-      "Click on the Forgotten Password button",
-      "Verify that Find your account text is visible in the landing page"
+      "Click on Create new account button",
+      "Enter Amar in first name field",
+      "Enter Kumar in Surname field",
+      "Enter 9902817262 in Email field"
     ]
   },
   {
-    "id": "bdd096d5",
-    "name": "Google Search Flow",
+    "id": "f8f9da5d",
+    "name": "Google Search",
     "url": "",
     "steps": [
-      "Launch the URL https://www.google.com",
-      "Enter text Incture Technologies in the search box",
-      "Press Enter"
+      "Launch https://www.google.com",
+      "Enter Incture technologies in search bar",
+      "Press enter"
     ]
   }
 ]
