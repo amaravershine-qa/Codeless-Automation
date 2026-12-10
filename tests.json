@@ -24,5 +24,27 @@
       "Enter Incture technologies in search bar",
       "Press enter"
     ]
+  },
+  {
+    "id": "af40966d",
+    "name": "Pop Up Handling flow",
+    "url": "",
+    "steps": [
+      "Launch the URL https://the-internet.herokuapp.com/entry_ad",
+      "Dismiss the pop up"
+    ]
+  },
+  {
+    "id": "30b7648b",
+    "name": "iFrames Testing",
+    "url": "",
+    "steps": [
+      "Launch the website https://the-internet.herokuapp.com/frames",
+      "Click on iFrame",
+      "Wait till the page loads completely",
+      "Switch to iFrame \"mce_0_ifr\"",
+      "Enter text \"Testing iFrame\"",
+      "Switch back to main page"
+    ]
   }
 ]

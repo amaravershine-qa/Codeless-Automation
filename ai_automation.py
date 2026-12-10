@@ -50,6 +50,10 @@ POPUP_RE = re.compile(r"\bpop(?:\s|-)?up\b|\b(?:modal|dialog|alert)\b", re.I)
 POPUP_DISMISS_RE = re.compile(r"\b(?:dismiss|close|cancel)\b", re.I)
 POPUP_ACCEPT_RE = re.compile(r"\b(?:accept|approve|confirm|allow|agree|continue|okay|ok)\b", re.I)
 POPUP_CHOOSE_RE = re.compile(r"\b(?:select|choose|click)\b", re.I)
+SWITCH_MAIN_FRAME_RE = re.compile(
+    r"\b(?:switch|return|go)\s+(?:back\s+)?to\s+(?:the\s+)?(?:main|top[- ]level)\s+(?:screen|page|frame|content)\b", re.I)
+SWITCH_PARENT_FRAME_RE = re.compile(
+    r"\b(?:switch|return|go)\s+back\s+to\s+(?:the\s+)?(?:previous|parent)(?:\s+(?:screen|page|frame))?\b", re.I)
 
 # --------------------------------------------------------------------------
 # 1. Intent parsing (LLM, forced tool call => reliable JSON)
@@ -62,7 +66,8 @@ PARSE_TOOL = {
         "properties": {
             "action": {"type": "string", "enum": [
                 "navigate", "press_key", "click", "type", "check", "uncheck", "select_radio",
-                "select_option", "handle_popup", "assert_text_present", "assert_visible",
+                "select_option", "handle_popup", "switch_frame", "switch_parent_frame",
+                "switch_main_frame", "assert_text_present", "assert_visible",
                 "assert_hidden", "assert_enabled", "wait_for_element",
                 "wait_for_page_load"]},
             "target_description": {"type": "string",
@@ -91,6 +96,8 @@ PARSE_SYSTEM = (
     "'Select Male as Gender' as dropdown Gender with value Male. "
     "For popup commands, use handle_popup. Set popup_action to dismiss, accept, or select; "
     "when the user names a particular popup option, use select and put its exact label in value. "
+    "For iframe navigation, use switch_frame with the iframe description as target_description; "
+    "use switch_parent_frame to return to the previous frame and switch_main_frame to return to the top page. "
     "'Wait till page is loaded' -> wait_for_page_load. 'Wait till X is visible/gone' -> "
     "wait_for_element with state. Never invent values. Keep placeholders such as "
     "{{PASSWORD}} exactly as written. For steps like 'launch/open the start URL, application or site' that give no actual address, use navigate and leave value empty."
@@ -316,6 +323,35 @@ def parse_popup_instruction(prompt):
     return None
 
 
+def parse_frame_instruction(prompt):
+    """Recognize frame navigation and return the frame description, if provided."""
+    prompt = prompt or ""
+    if SWITCH_MAIN_FRAME_RE.search(prompt):
+        return {"action": "switch_main_frame"}
+    if SWITCH_PARENT_FRAME_RE.search(prompt):
+        return {"action": "switch_parent_frame"}
+    if not re.search(r"\b(?:switch|move|focus|enter)\s+(?:to|into)\b", prompt, re.I):
+        return None
+    target = ""
+    match = re.search(
+        r"\b(?:switch|move|focus|enter)\s+(?:to|into)\s+(?:the\s+)?"
+        r"(?:iframe|frame)\b(?:\s+(?:named|called|titled|with\s+(?:the\s+)?(?:name|title|id|url)))?\s*(.*?)\s*[.!]?\s*$",
+        prompt, re.I)
+    if match:
+        target = match.group(1).strip()
+    else:
+        match = re.search(
+            r"\b(?:switch|move|focus|enter)\s+(?:to|into)\s+(?:the\s+)?(.+?)\s+(?:iframe|frame)\b",
+            prompt, re.I)
+        if match:
+            target = match.group(1).strip()
+    target = re.sub(r"^(?:named|called|titled|with\s+(?:the\s+)?(?:name|title|id|url))\s+", "", target, flags=re.I)
+    target = target.strip(" \"'.,!?;")
+    if target.lower() in {"the", "this", "that", "iframe", "frame"}:
+        target = ""
+    return {"action": "switch_frame", "target_description": target}
+
+
 def prefilter(target, cands, k=40):
     if len(cands) <= k:
         return sorted(cands, key=lambda e: -score(target, e)) if target else cands
@@ -411,6 +447,8 @@ class Agent:
     def __init__(self, page, interactive=True, start_url=None, popup_prompts=None):
         self.start_url = start_url
         self.page, self.net, self.n = page, NetTracker(page), 0
+        self.active_frame = None
+        self.frame_stack = []
         self.interactive = interactive and sys.stdin.isatty()
         self.popup_plans = [
             {"instruction": instruction, "handled": False, "result": ""}
@@ -420,6 +458,10 @@ class Agent:
         self.popup_commands = [plan for plan in self.popup_plans if plan]
         self.last_native_popup = None
         self.page.on("dialog", self._handle_native_dialog)
+
+    @property
+    def surface(self):
+        return self.active_frame or self.page
 
     # ---- public entry -----------------------------------------------------
     async def run(self, prompt) -> Result:
@@ -434,9 +476,10 @@ class Agent:
             step = ({"action": "press_key", "value": "Enter"} if key_press else
                     plan["instruction"] if plan else
                     parse_popup_instruction(prompt) or
+                    parse_frame_instruction(prompt) or
                     await ask_tool(PARSE_SYSTEM, prompt, PARSE_TOOL))
             if step.get("action") == "select_option":
-                snap = await self.page.evaluate(SNAPSHOT_JS, "interactive")
+                snap = await self.surface.evaluate(SNAPSHOT_JS, "interactive")
                 step = orient_select_option(prompt, step, compatible(snap, "select_option"))
             if step.get("value"):
                 step["value"] = expand_env(step["value"])
@@ -467,6 +510,17 @@ class Agent:
             await self.page.goto(url)
             await self.wait_ready(timeout=15000)
             return f"Opened {url}"
+        if a == "switch_frame":
+            return await self.switch_frame(step.get("target_description", ""))
+        if a == "switch_parent_frame":
+            previous = self.frame_stack.pop() if self.frame_stack else None
+            self.active_frame = previous
+            name = previous.name if previous else "main page"
+            return f"Switched back to {name or 'parent frame'}"
+        if a == "switch_main_frame":
+            self.active_frame = None
+            self.frame_stack.clear()
+            return "Switched back to the main page"
         if a == "handle_popup":
             return await self.handle_popup(step)
         if a in INTERACT:
@@ -481,6 +535,51 @@ class Agent:
             await self.wait_ready(timeout=step.get("timeout_ms") or 30000)
             return "Page is fully loaded (document complete, no in-flight requests, DOM stable)"
         raise ValueError(f"Unsupported action {a}")
+
+    async def switch_frame(self, target):
+        frames = [frame for frame in self.page.frames if frame.parent_frame is not None]
+        if not frames:
+            raise LookupError("No iframe is available on the current page.")
+        if len(frames) == 1:
+            chosen = frames[0]
+        else:
+            if not tokens(target):
+                available = "; ".join(f"{frame.name or frame.url}" for frame in frames)
+                raise LookupError(f"More than one iframe is available. Specify one of: {available}")
+            ranked = []
+            for index, frame in enumerate(frames, 1):
+                attrs = {}
+                try:
+                    element = await frame.frame_element()
+                    attrs = await element.evaluate("""el => ({
+                      id: el.id || '', name: el.name || '', title: el.title || '',
+                      src: el.getAttribute('src') || '', aria: el.getAttribute('aria-label') || ''
+                    })""")
+                except Exception:  # noqa: BLE001  frame may have detached during inspection
+                    pass
+                try:
+                    content = (await frame.locator("body").inner_text(timeout=1000))[:2000]
+                except Exception:  # noqa: BLE001  blank and cross-origin frames may have no body yet
+                    content = ""
+                fields = {
+                    "id": str(index), "text": " ".join([frame.name, frame.url, content]),
+                    "label": attrs.get("title", ""), "placeholder": attrs.get("src", ""),
+                    "name": attrs.get("name", ""), "aria": attrs.get("aria", ""),
+                    "domid": attrs.get("id", ""),
+                }
+                ranked.append((score(target, fields), frame, fields))
+            ranked.sort(key=lambda item: item[0], reverse=True)
+            if ranked[0][0] < 0.25:
+                available = "; ".join(
+                    " ".join(value for value in (fields["name"], fields["label"], fields["domid"], fields["placeholder"], fields["text"][:120]) if value)
+                    for _, _, fields in ranked)
+                raise LookupError(f"No iframe matched '{target}'. Available frames: {available}")
+            if len(ranked) > 1 and ranked[0][0] - ranked[1][0] < 0.03:
+                raise LookupError(f"More than one iframe matches '{target}'. Please describe its name, URL, or content more specifically.")
+            chosen = ranked[0][1]
+        self.frame_stack.append(self.active_frame)
+        self.active_frame = chosen
+        return f"Switched to iframe {chosen.name or chosen.url or '(unnamed)'}"
 
     async def _handle_native_dialog(self, dialog):
         plan = next((item for item in self.popup_commands if not item["handled"]), None)
@@ -502,12 +601,17 @@ class Agent:
         selectors = ('dialog[open], [role="dialog"], [role="alertdialog"], '
                      '[aria-modal="true"], [class*="modal" i], '
                      '[class*="popup" i], [class*="dialog" i]')
-        candidates = self.page.locator(selectors)
+        candidates = self.surface.locator(selectors)
         visible = []
         for index in range(await candidates.count()):
             candidate = candidates.nth(index)
             if await candidate.is_visible():
-                visible.append(candidate)
+                nested = await candidate.evaluate(
+                    "(el, selector) => { let node = el.parentElement; "
+                    "while (node) { if (node.matches(selector)) return true; node = node.parentElement; } "
+                    "return false; }", selectors)
+                if not nested:
+                    visible.append(candidate)
         if not visible:
             if self.last_native_popup:
                 result, self.last_native_popup = self.last_native_popup, None
@@ -551,6 +655,10 @@ class Agent:
                     await popup.wait_for(state="hidden", timeout=3000)
                     result = "dismissed" if action == "dismiss" else "accepted"
                     return f"Popup {result} using '{label}'"
+            if await click_unique(popup.get_by_text(pattern, exact=True), label):
+                await popup.wait_for(state="hidden", timeout=3000)
+                result = "dismissed" if action == "dismiss" else "accepted"
+                return f"Popup {result} using '{label}'"
         if action == "dismiss":
             await self.page.keyboard.press("Escape")
             await popup.wait_for(state="hidden", timeout=3000)
@@ -560,7 +668,7 @@ class Agent:
     # ---- resolution helpers ----------------------------------------------
     async def resolve(self, step, mode):
         target = step.get("target_description", "")
-        snap = await self.page.evaluate(SNAPSHOT_JS, mode)
+        snap = await self.surface.evaluate(SNAPSHOT_JS, mode)
         cands = compatible(snap, step["action"]) if mode == "interactive" else snap
         try:
             return await pick(target, step["action"], cands)
@@ -575,7 +683,7 @@ class Agent:
             return amb.options[choice]
 
     def loc(self, el):
-        return self.page.locator(f'[data-ai-id="{el["id"]}"]')
+        return self.surface.locator(f'[data-ai-id="{el["id"]}"]')
 
     # ---- interact ------------------------------------------------------------
     async def interact(self, step):
@@ -590,7 +698,10 @@ class Agent:
             await asyncio.sleep(0.3)
         elif a == "type":
             await loc.fill(v)
-            await expect(loc).to_have_value(v, timeout=3000)
+            if el["editable"]:
+                await expect(loc).to_have_text(v, timeout=3000)
+            else:
+                await expect(loc).to_have_value(v, timeout=3000)
         elif a in ("check", "uncheck", "select_radio"):
             want = a != "uncheck"
             try:
@@ -609,11 +720,11 @@ class Agent:
             else:
                 await loc.click()
                 option_name = re.compile(r"^" + re.escape(v.strip()) + r"$", re.I)
-                option = self.page.get_by_role("option", name=option_name)
+                option = self.surface.get_by_role("option", name=option_name)
                 try:
                     await option.first.wait_for(state="visible", timeout=3000)
                 except Exception:  # noqa: BLE001  custom menus may omit option roles
-                    option = self.page.get_by_text(option_name)
+                    option = self.surface.get_by_text(option_name)
                     await option.first.wait_for(state="visible", timeout=3000)
                 visible = []
                 for i in range(await option.count()):
@@ -634,7 +745,7 @@ class Agent:
         text, t = step.get("text"), step.get("timeout_ms") or 5000
         if not text:
             raise ValueError("Which text should I verify? Please include it in the step.")
-        loc = self.page.get_by_text(text).first  # contains, case-insensitive
+        loc = self.surface.get_by_text(text).first  # contains, case-insensitive
         try:
             if step.get("negate"):
                 await expect(loc).not_to_be_visible(timeout=t)
@@ -642,7 +753,7 @@ class Agent:
             await expect(loc).to_be_visible(timeout=t)
             return f'Text "{text}" is present and visible'
         except AssertionError:
-            n = await self.page.get_by_text(text).count()
+            n = await self.surface.get_by_text(text).count()
             raise AssertionError(f'Text "{text}" ' + (
                 "exists in the DOM but is hidden" if n else "was not found on the page"))
 
@@ -689,7 +800,7 @@ class Agent:
         deadline = time.monotonic() + timeout / 1000
         llm_calls, first = 0, True
         while time.monotonic() < deadline:
-            snap = await self.page.evaluate(SNAPSHOT_JS, "content")
+            snap = await self.surface.evaluate(SNAPSHOT_JS, "content")
             cands = prefilter(desc, snap, k=40)
             cheap = bool(cands) and score(desc, cands[0]) >= 0.5
             if first and not cheap and state in ("hidden", "detached"):
