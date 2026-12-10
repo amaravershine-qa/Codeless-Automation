@@ -107,6 +107,11 @@ class TestIn(BaseModel):
     prompts: str
 
 
+class TestUpdate(BaseModel):
+    name: str = ""
+    prompts: str
+
+
 class SuiteIn(BaseModel):
     name: str = ""
     test_ids: list[str]
@@ -159,6 +164,23 @@ def delete_test(tid: str):
             suite["test_ids"] = [test_id for test_id in suite["test_ids"] if test_id != tid]
         save_suites(suites)
     return {"ok": True}
+
+
+@app.put("/api/tests/{tid}")
+def update_test(tid: str, body: TestUpdate):
+    tests = load()
+    test = next((item for item in tests if item["id"] == tid), None)
+    if not test:
+        raise HTTPException(404, "Test case not found")
+    if any(run["test_id"] == tid and run["status"] == "running" for run in runs.values()):
+        raise HTTPException(409, "Cannot edit a test case while it is running")
+    steps = parse_prompts(body.prompts)
+    if not steps:
+        raise HTTPException(400, "A test case must have at least one step.")
+    test["name"] = body.name.strip() or test["name"]
+    test["steps"] = steps
+    save(tests)
+    return test
 
 
 @app.get("/api/suites")
@@ -226,7 +248,8 @@ async def execute(rid: str, test: dict) -> None:
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=False, slow_mo=250)  # visible browser
             page = await browser.new_page(viewport={"width": 1280, "height": 800})
-            agent = Agent(page, interactive=False, start_url=test.get("url"))
+            agent = Agent(page, interactive=False, start_url=test.get("url"),
+                          popup_prompts=test["steps"])
             if test.get("url"):
                 await page.goto(test["url"])
             for i, prompt in enumerate(test["steps"]):

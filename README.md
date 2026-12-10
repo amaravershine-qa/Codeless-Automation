@@ -74,7 +74,7 @@ password. The LaunchAgent stores its configuration in a user-only plist. Do not 
 port 8000 from your router; this setup is for a trusted LAN, not public internet access.
 
 ## Supported steps
-click, type, press keyboard keys, check/uncheck, select radio, select dropdown option, open URL,
+ click, type, press keyboard keys, check/uncheck, select radio, select dropdown option, dismiss/accept a popup or select a named popup option, open URL,
 verify text present/absent, verify element visible/hidden/enabled,
 wait for element (visible/hidden/enabled/attached/detached), wait for page load.
 Use `{{PASSWORD}}` in a step to fill from an environment variable locally, never sent to the model.

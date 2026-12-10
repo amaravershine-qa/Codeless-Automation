@@ -45,6 +45,11 @@ ARTIFACTS.mkdir(exist_ok=True)
 
 INTERACT = {"click", "type", "check", "uncheck", "select_radio", "select_option"}
 KEY_PRESS = re.compile(r"^\s*(?:press|hit)\s+(?:the\s+)?(enter|return)(?:\s+key)?[.!]?\s*$", re.I)
+SELECT_AS = re.compile(r"^\s*select\s+(.+?)\s+as\s+(.+?)\s*[.!]?\s*$", re.I)
+POPUP_RE = re.compile(r"\bpop(?:\s|-)?up\b|\b(?:modal|dialog|alert)\b", re.I)
+POPUP_DISMISS_RE = re.compile(r"\b(?:dismiss|close|cancel)\b", re.I)
+POPUP_ACCEPT_RE = re.compile(r"\b(?:accept|approve|confirm|allow|agree|continue|okay|ok)\b", re.I)
+POPUP_CHOOSE_RE = re.compile(r"\b(?:select|choose|click)\b", re.I)
 
 # --------------------------------------------------------------------------
 # 1. Intent parsing (LLM, forced tool call => reliable JSON)
@@ -57,13 +62,15 @@ PARSE_TOOL = {
         "properties": {
             "action": {"type": "string", "enum": [
                 "navigate", "press_key", "click", "type", "check", "uncheck", "select_radio",
-                "select_option", "assert_text_present", "assert_visible",
+                "select_option", "handle_popup", "assert_text_present", "assert_visible",
                 "assert_hidden", "assert_enabled", "wait_for_element",
                 "wait_for_page_load"]},
             "target_description": {"type": "string",
-                "description": "Natural-language description of the element, if the step refers to one."},
+                "description": "For select_option, describe the dropdown, not the desired option."},
             "text": {"type": "string", "description": "Literal text to look for (assert_text_present)."},
-            "value": {"type": "string", "description": "Key to press, text to type, option to select, or URL to open."},
+            "value": {"type": "string", "description": "Key to press, text to type, option to select, or URL to open. For select_option, this is the option label/value."},
+            "popup_action": {"type": "string", "enum": ["dismiss", "accept", "select"],
+                "description": "How to handle a popup. Use select when value names a specific popup option."},
             "state": {"type": "string",
                 "enum": ["visible", "hidden", "enabled", "attached", "detached"],
                 "description": "Target state for wait_for_element."},
@@ -79,6 +86,11 @@ PARSE_SYSTEM = (
     "do not search the page for a key or button. "
     "Use assert_text_present when the user gives literal text to look for; use "
     "assert_visible/assert_hidden/assert_enabled when they refer to an element. "
+    "For dropdown commands, use select_option with the dropdown in target_description "
+    "and the desired option in value. Interpret both 'Select Gender as Male' and "
+    "'Select Male as Gender' as dropdown Gender with value Male. "
+    "For popup commands, use handle_popup. Set popup_action to dismiss, accept, or select; "
+    "when the user names a particular popup option, use select and put its exact label in value. "
     "'Wait till page is loaded' -> wait_for_page_load. 'Wait till X is visible/gone' -> "
     "wait_for_element with state. Never invent values. Keep placeholders such as "
     "{{PASSWORD}} exactly as written. For steps like 'launch/open the start URL, application or site' that give no actual address, use navigate and leave value empty."
@@ -157,7 +169,7 @@ def expand_env(value):
 SNAPSHOT_JS = r"""
 (mode) => {
   document.querySelectorAll('[data-ai-id]').forEach(e => e.removeAttribute('data-ai-id'));
-  const INTER = 'a,button,input,select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=combobox],[role=tab],[role=menuitem],[onclick],[contenteditable=""],[contenteditable=true]';
+    const INTER = 'a,button,input,select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=combobox],[role=tab],[role=menuitem],[aria-haspopup],[onclick],[contenteditable=""],[contenteditable=true]';
   const CONTENT = 'h1,h2,h3,h4,h5,h6,p,span,div,li,td,th,label,legend,img[alt],[role=alert],[role=status],[aria-live]';
   const sel = mode === 'interactive' ? INTER : INTER + ',' + CONTENT;
   const clean = s => (s || '').replace(/\s+/g, ' ').trim();
@@ -174,7 +186,9 @@ SNAPSHOT_JS = r"""
     if (!isInter && !own && !(tag === 'img')) continue;
     const full = clean(el.innerText || el.textContent);
     const text = isForm ? '' : (isInter ? full : (own || el.getAttribute('alt') || '')).slice(0, 80);
-    const labels = el.labels ? [...el.labels].map(l => clean(l.innerText)).join(' ') : '';
+        const labels = el.labels ? [...el.labels].map(l => clean(l.innerText)).join(' ') : '';
+        const labelledBy = (el.getAttribute('aria-labelledby') || '').split(/\s+/)
+            .map(id => document.getElementById(id)).filter(Boolean).map(l => clean(l.innerText || l.textContent)).join(' ');
     const sec = el.closest('form,fieldset,section,dialog,[role=dialog],nav,header,footer');
     let section = '';
     if (sec) {
@@ -186,7 +200,9 @@ SNAPSHOT_JS = r"""
     out.push({id, tag, type: (el.getAttribute('type') || '').toLowerCase(),
       role: el.getAttribute('role') || '', text, label: labels,
       placeholder: el.getAttribute('placeholder') || '', name: el.getAttribute('name') || '',
-      aria: el.getAttribute('aria-label') || '', domid: el.id || '', section: section.slice(0, 40),
+    aria: clean([el.getAttribute('aria-label'), labelledBy].filter(Boolean).join(' ')),
+    haspopup: el.getAttribute('aria-haspopup') || '',
+    domid: el.id || '', section: section.slice(0, 40),
       visible: isVis(el), enabled: !el.disabled, editable: el.isContentEditable === true});
     if (n >= 400) break;
   }
@@ -226,7 +242,8 @@ def compatible(snap, action):
         if action == "select_radio":
             return (t == "input" and ty == "radio") or r == "radio"
         if action == "select_option":
-            return t == "select" or r in ("combobox", "listbox")
+            return (t == "select" or r in ("combobox", "listbox")
+                    or e.get("haspopup") in ("listbox", "menu", "true"))
         return True
 
     out = [e for e in snap if ok(e)]
@@ -234,6 +251,69 @@ def compatible(snap, action):
     if action in ("click", "type", "select_option"):
         out = [e for e in out if e["visible"]]
     return out
+
+
+def orient_select_option(prompt, step, cands):
+    """Use page metadata to distinguish dropdown-first and option-first phrasing."""
+    match = SELECT_AS.fullmatch(prompt or "")
+    if not match or step.get("action") != "select_option" or not cands:
+        return step
+    first, second = (part.strip() for part in match.groups())
+    first_score = max(score(first, e) for e in cands)
+    second_score = max(score(second, e) for e in cands)
+    if first_score == second_score:
+        return step
+    target, value = (first, second) if first_score > second_score else (second, first)
+    return {**step, "target_description": target, "value": value}
+
+
+def parse_popup_instruction(prompt):
+    """Recognize common popup commands without an extra model call."""
+    if not POPUP_RE.search(prompt or ""):
+        return None
+    quoted = re.search(r"['\"]([^'\"]+)['\"]", prompt)
+    specific = re.search(
+        r"\b(?:accept|select|choose|click)\s+(?:the\s+)?(.+?)\s+"
+        r"(?:option|button)\s+(?:in|on|inside|of)\s+(?:the\s+)?"
+        r"(?:pop(?:\s|-)?up|modal|dialog|alert)\b", prompt, re.I)
+    if not specific:
+        specific = re.search(
+            r"\b(?:accept|select|choose|click)\s+(?:the\s+)?"
+            r"(?:option|button)\s+(?:named\s+|called\s+)?(.+?)\s+"
+            r"(?:in|on|inside|of)\s+(?:the\s+)?"
+            r"(?:pop(?:\s|-)?up|modal|dialog|alert)\b", prompt, re.I)
+    if not specific and quoted:
+        specific = re.search(
+            r"\b(?:accept|select|choose|click)\b.*?\b"
+            r"(?:in|on|inside|of)\s+(?:the\s+)?"
+            r"(?:pop(?:\s|-)?up|modal|dialog|alert)\b", prompt, re.I)
+        if specific:
+            return {"action": "handle_popup", "popup_action": "select",
+                    "value": quoted.group(1).strip()}
+    if POPUP_DISMISS_RE.search(prompt):
+        return {"action": "handle_popup", "popup_action": "dismiss", "value": ""}
+    if specific:
+        option = specific.group(1).strip().strip("'\".,!? ")
+        option = re.sub(r"^(?:the\s+)?(?:option|button|choice)\s+", "", option, flags=re.I)
+        option = re.sub(r"\s+(?:option|button|choice)$", "", option, flags=re.I).strip()
+        return {"action": "handle_popup", "popup_action": "select", "value": option}
+    named_option = re.search(
+        r"\b(?:accept|select|choose|click)\s+(?:the\s+)?(.+?)\s+"
+        r"(?:in|on|inside|of)\s+(?:the\s+)?"
+        r"(?:pop(?:\s|-)?up|modal|dialog|alert)\b", prompt, re.I)
+    if named_option:
+        option = named_option.group(1).strip().strip("'\".,!? ")
+        option = re.sub(r"^(?:the\s+)?(?:option|button|choice)\s+", "", option, flags=re.I)
+        option = re.sub(r"\s+(?:option|button|choice)$", "", option, flags=re.I).strip()
+        if option:
+            return {"action": "handle_popup", "popup_action": "select", "value": option}
+    if POPUP_ACCEPT_RE.search(prompt):
+        return {"action": "handle_popup", "popup_action": "select" if quoted else "accept",
+                "value": quoted.group(1).strip() if quoted else ""}
+    if POPUP_CHOOSE_RE.search(prompt):
+        return {"action": "handle_popup", "popup_action": "select",
+                "value": quoted.group(1).strip() if quoted else ""}
+    return None
 
 
 def prefilter(target, cands, k=40):
@@ -328,10 +408,18 @@ class Result:
 
 
 class Agent:
-    def __init__(self, page, interactive=True, start_url=None):
+    def __init__(self, page, interactive=True, start_url=None, popup_prompts=None):
         self.start_url = start_url
         self.page, self.net, self.n = page, NetTracker(page), 0
         self.interactive = interactive and sys.stdin.isatty()
+        self.popup_plans = [
+            {"instruction": instruction, "handled": False, "result": ""}
+            if (instruction := parse_popup_instruction(prompt)) is not None else None
+            for prompt in popup_prompts or []
+        ]
+        self.popup_commands = [plan for plan in self.popup_plans if plan]
+        self.last_native_popup = None
+        self.page.on("dialog", self._handle_native_dialog)
 
     # ---- public entry -----------------------------------------------------
     async def run(self, prompt) -> Result:
@@ -339,11 +427,22 @@ class Agent:
         step = None
         try:
             key_press = KEY_PRESS.fullmatch(prompt or "")
+            plan = self.popup_plans[self.n - 1] if self.n <= len(self.popup_plans) else None
+            if plan and plan["handled"]:
+                result, self.last_native_popup = plan["result"], None
+                return Result(True, result, plan["instruction"])
             step = ({"action": "press_key", "value": "Enter"} if key_press else
+                    plan["instruction"] if plan else
+                    parse_popup_instruction(prompt) or
                     await ask_tool(PARSE_SYSTEM, prompt, PARSE_TOOL))
+            if step.get("action") == "select_option":
+                snap = await self.page.evaluate(SNAPSHOT_JS, "interactive")
+                step = orient_select_option(prompt, step, compatible(snap, "select_option"))
             if step.get("value"):
                 step["value"] = expand_env(step["value"])
             msg = await self.dispatch(step)
+            if plan and step.get("action") == "handle_popup":
+                plan["handled"], plan["result"] = True, msg
             return Result(True, msg, step)
         except Exception as ex:  # noqa: BLE001
             shot = str(ARTIFACTS / f"step{self.n}_fail.png")
@@ -368,6 +467,8 @@ class Agent:
             await self.page.goto(url)
             await self.wait_ready(timeout=15000)
             return f"Opened {url}"
+        if a == "handle_popup":
+            return await self.handle_popup(step)
         if a in INTERACT:
             return await self.interact(step)
         if a == "assert_text_present":
@@ -380,6 +481,81 @@ class Agent:
             await self.wait_ready(timeout=step.get("timeout_ms") or 30000)
             return "Page is fully loaded (document complete, no in-flight requests, DOM stable)"
         raise ValueError(f"Unsupported action {a}")
+
+    async def _handle_native_dialog(self, dialog):
+        plan = next((item for item in self.popup_commands if not item["handled"]), None)
+        instruction = plan["instruction"] if plan else {
+            "action": "handle_popup", "popup_action": "dismiss", "value": ""}
+        action = instruction.get("popup_action", "dismiss")
+        if action == "dismiss":
+            await dialog.dismiss()
+            result = "Native browser popup dismissed"
+        else:
+            await dialog.accept()
+            result = "Native browser popup accepted"
+        self.last_native_popup = result
+        if plan:
+            plan["handled"], plan["result"] = True, result
+
+    async def handle_popup(self, step):
+        action, value = step.get("popup_action", "accept"), (step.get("value") or "").strip()
+        selectors = ('dialog[open], [role="dialog"], [role="alertdialog"], '
+                     '[aria-modal="true"], [class*="modal" i], '
+                     '[class*="popup" i], [class*="dialog" i]')
+        candidates = self.page.locator(selectors)
+        visible = []
+        for index in range(await candidates.count()):
+            candidate = candidates.nth(index)
+            if await candidate.is_visible():
+                visible.append(candidate)
+        if not visible:
+            if self.last_native_popup:
+                result, self.last_native_popup = self.last_native_popup, None
+                return result
+            raise LookupError("No visible popup or dialog was found.")
+        popup = visible[-1]
+
+        async def click_unique(locator, description):
+            matches = []
+            for index in range(await locator.count()):
+                item = locator.nth(index)
+                if await item.is_visible():
+                    matches.append(item)
+            if len(matches) > 1:
+                raise LookupError(f"Multiple visible popup controls match {description!r}.")
+            if matches:
+                await matches[0].click(timeout=3000)
+                return True
+            return False
+
+        if action == "select":
+            if not value:
+                raise ValueError("Name the option to select in the popup.")
+            pattern = re.compile(r"^" + re.escape(value) + r"$", re.I)
+            for role in ("button", "option", "link", "menuitem"):
+                if await click_unique(popup.get_by_role(role, name=pattern), value):
+                    return f"Selected popup option '{value}'"
+            if await click_unique(popup.get_by_text(pattern, exact=True), value):
+                return f"Selected popup option '{value}'"
+            raise LookupError(f"No visible popup option matches '{value}'.")
+
+        labels = (("Close", "Dismiss", "Cancel", "Not now", "No thanks", "No")
+                  if action == "dismiss" else
+                  ("Accept", "Agree", "Allow", "Confirm", "Continue", "OK", "Okay", "Yes"))
+        pattern = (re.compile(r"^(?:close|dismiss|cancel|not now|no thanks|no)\b", re.I)
+                   if action == "dismiss" else
+                   re.compile(r"^(?:accept|agree|allow|confirm|continue|okay|ok|yes)\b", re.I))
+        for label in labels:
+            for role in ("button", "link"):
+                if await click_unique(popup.get_by_role(role, name=pattern), label):
+                    await popup.wait_for(state="hidden", timeout=3000)
+                    result = "dismissed" if action == "dismiss" else "accepted"
+                    return f"Popup {result} using '{label}'"
+        if action == "dismiss":
+            await self.page.keyboard.press("Escape")
+            await popup.wait_for(state="hidden", timeout=3000)
+            return "Popup dismissed with Escape"
+        raise LookupError("No Accept, Agree, Allow, Confirm, Continue, or OK control was found in the popup.")
 
     # ---- resolution helpers ----------------------------------------------
     async def resolve(self, step, mode):
@@ -423,11 +599,35 @@ class Agent:
                 await loc.set_checked(want, force=True, timeout=3000)
             await expect(loc).to_be_checked(checked=want, timeout=3000)
         elif a == "select_option":
-            try:
-                await loc.select_option(label=v, timeout=3000)
-            except Exception:  # noqa: BLE001
-                await loc.select_option(value=v, timeout=3000)
-        return f"{a} -> {what}" + (f' (value="{v}")' if v and a == "type" and el["type"] != "password" else "")
+            if not v.strip():
+                raise ValueError("Which dropdown option should I select?")
+            if el["tag"] == "select":
+                try:
+                    await loc.select_option(label=v, timeout=3000)
+                except Exception:  # noqa: BLE001
+                    await loc.select_option(value=v, timeout=3000)
+            else:
+                await loc.click()
+                option_name = re.compile(r"^" + re.escape(v.strip()) + r"$", re.I)
+                option = self.page.get_by_role("option", name=option_name)
+                try:
+                    await option.first.wait_for(state="visible", timeout=3000)
+                except Exception:  # noqa: BLE001  custom menus may omit option roles
+                    option = self.page.get_by_text(option_name)
+                    await option.first.wait_for(state="visible", timeout=3000)
+                visible = []
+                for i in range(await option.count()):
+                    candidate = option.nth(i)
+                    if await candidate.is_visible():
+                        visible.append(candidate)
+                if not visible:
+                    raise LookupError(f"No visible dropdown option matches '{v}'.")
+                if len(visible) > 1:
+                    raise LookupError(f"More than one visible dropdown option matches '{v}'.")
+                await visible[0].click(timeout=3000)
+        return f"{a} -> {what}" + (
+            f' (value="{v}")' if v and a == "type" and el["type"] != "password" else
+            f' (option="{v}")' if v and a == "select_option" else "")
 
     # ---- verify ----------------------------------------------------------------
     async def assert_text(self, step):
@@ -531,13 +731,15 @@ async def main():
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=args.headless)
         page = await browser.new_page(viewport={"width": 1280, "height": 800})
-        agent = Agent(page, interactive=not args.steps, start_url=args.url)
+        script_steps = ([line.strip() for line in Path(args.steps).read_text().splitlines()
+                         if line.strip() and not line.startswith("#")] if args.steps else [])
+        agent = Agent(page, interactive=not args.steps, start_url=args.url,
+                      popup_prompts=script_steps)
         if args.url:
             await page.goto(args.url)
         failed = False
         if args.steps:
-            lines = [l.strip() for l in Path(args.steps).read_text().splitlines()]
-            for i, line in enumerate([l for l in lines if l and not l.startswith("#")], 1):
+            for i, line in enumerate(script_steps, 1):
                 r = await agent.run(line)
                 show(i, line, r)
                 if not r.ok:

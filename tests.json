@@ -8,7 +8,11 @@
       "Click on Create new account button",
       "Enter Amar in first name field",
       "Enter Kumar in Surname field",
-      "Enter 9902817262 in Email field"
+      "Enter 9902817262 in Email field",
+      "Select Male as Gender",
+      "Select 5 as Day",
+      "Select September as Month",
+      "Select 1988 as Year"
     ]
   },
   {

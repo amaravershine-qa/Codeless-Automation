@@ -31,6 +31,8 @@
   @media (max-width: 600px) {
     .grid, .suite-toolbar { grid-template-columns: 1fr; }
     .suite-toolbar .actions { justify-content: space-between; }
+    .tc-head { align-items: flex-start; }
+    .tc-actions { flex-wrap: wrap; justify-content: flex-end; }
   }
   button { font: inherit; font-weight: 600; border-radius: 7px; padding: 9px 16px; cursor: pointer; border: 1px solid transparent; }
   .primary { background: var(--accent); color: var(--accent-text); }
@@ -41,12 +43,17 @@
   .tc-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
   .tc-info { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
   .tc-info > div { min-width: 0; }
+  .tc-actions { align-items: center; }
+  .icon-button { width: 36px; min-width: 36px; padding: 6px; font-size: 17px; line-height: 1; }
   .test-choice { width: 20px; height: 20px; margin: 2px 0 0; accent-color: var(--accent); flex-shrink: 0; }
   .tc-head h3 { margin: 0; font-size: 16px; }
   .meta { color: var(--muted); font-size: 13px; word-break: break-all; }
   .actions { display: flex; gap: 8px; flex-shrink: 0; }
   .suite-toolbar { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: end; margin: 12px 0; }
   .suite-members { margin-top: 6px; }
+  .test-editor { border-top: 1px solid var(--border); margin-top: 14px; padding-top: 14px; }
+  .test-editor textarea { min-height: 180px; }
+  .editor-actions { justify-content: flex-end; }
   ol { list-style: none; padding: 0; margin: 14px 0 0; }
   li { display: flex; gap: 10px; padding: 7px 0; border-top: 1px solid var(--border); }
   .ico { width: 20px; text-align: center; flex-shrink: 0; font-weight: 700; }
@@ -115,6 +122,9 @@
   let tests = [];
   let suites = [];
   const selectedTests = new Set();
+  const expandedTests = new Set();
+  const editingTests = new Set();
+  const editDrafts = {};
   const runs = {};            // test id -> latest run data
   const suiteRuns = {};       // suite id -> latest suite status
 
@@ -134,14 +144,27 @@
       $('#list').innerHTML = tests.map(t => {
         const run = runs[t.id];
         const running = run && run.status === 'running';
+        const editing = editingTests.has(t.id);
+        const expanded = expandedTests.has(t.id) || editing;
         const steps = t.steps.map((p, i) => {
           const st = run?.steps?.[i] || { status: 'pending' };
           const shot = st.screenshot ? ` <a href="${st.screenshot}" target="_blank">screenshot</a>` : '';
           return `<li class="s-${st.status}"><span class="ico">${ICON[st.status]}</span>
             <div><div>${i + 1}. ${esc(p)}</div>${st.message ? `<div class="msg">${esc(st.message)}${shot}</div>` : ''}</div></li>`;
         }).join('');
+        const draft = editDrafts[t.id] || { name: t.name, prompts: t.steps.join('\n') };
         const badge = run ? `<span class="badge b-${run.status}">${BADGE[run.status]}</span>` : '';
         const err = run?.error ? `<div class="msg" style="color:var(--fail)">${esc(run.error)}</div>` : '';
+        const editor = editing ? `<div class="test-editor">
+          <label for="edit-name-${t.id}">Test case name</label>
+          <input id="edit-name-${t.id}" data-edit-name="${t.id}" value="${esc(draft.name)}">
+          <label for="edit-steps-${t.id}">Test steps (one per line)</label>
+          <textarea id="edit-steps-${t.id}" data-edit-steps="${t.id}">${esc(draft.prompts)}</textarea>
+          <div class="row editor-actions">
+            <button class="ghost" data-cancel-edit="${t.id}">Cancel</button>
+            <button class="primary" data-save-edit="${t.id}">Save changes</button>
+          </div>
+        </div>` : '';
         return `<article class="card">
           <div class="tc-head">
             <div class="tc-info">
@@ -149,11 +172,13 @@
               <div><h3>${esc(t.name)}${badge}</h3>
                 <div class="meta">${t.steps.length} step${t.steps.length > 1 ? 's' : ''}${t.url ? ' · ' + esc(t.url) : ''}</div></div>
             </div>
-            <div class="actions">
-              <button class="primary" data-run="${t.id}" ${running ? 'disabled' : ''}>${running ? 'Running…' : '▶ Run'}</button>
+            <div class="actions tc-actions">
+              <button class="ghost icon-button" data-edit="${t.id}" title="Edit test case" aria-label="Edit ${esc(t.name)}" ${running ? 'disabled' : ''}>✎</button>
+              <button class="ghost icon-button" data-toggle="${t.id}" aria-controls="steps-${t.id}" aria-expanded="${expanded}" aria-label="${expanded ? 'Collapse' : 'Expand'} ${esc(t.name)}">${expanded ? '▲' : '▼'}</button>
+              <button class="primary" data-run="${t.id}" ${running || editing ? 'disabled' : ''}>${running ? 'Running…' : '▶ Run'}</button>
               <button class="ghost" data-del="${t.id}" ${running ? 'disabled' : ''}>Delete</button>
             </div>
-          </div>${err}<ol>${steps}</ol></article>`;
+          </div>${err}<ol id="steps-${t.id}" ${expanded ? '' : 'hidden'}>${steps}</ol>${editor}</article>`;
       }).join('');
     }
     $('#selection-count').textContent = `${selectedTests.size} selected`;
@@ -214,6 +239,24 @@
         if (runs[id].status !== 'running') break;
       }
     } catch (e) { alert(e.message); }
+  }
+
+  async function saveTest(id) {
+    const btn = document.querySelector(`[data-save-edit="${id}"]`);
+    btn.disabled = true;
+    try {
+      const updated = await api(`/api/tests/${id}`, { method: 'PUT', body: JSON.stringify({
+        name: editDrafts[id].name, prompts: editDrafts[id].prompts
+      }) });
+      tests[tests.findIndex(test => test.id === id)] = updated;
+      editingTests.delete(id);
+      expandedTests.delete(id);
+      delete editDrafts[id];
+      render();
+    } catch (e) {
+      alert(e.message);
+      btn.disabled = false;
+    }
   }
 
   async function createSuite() {
@@ -287,13 +330,53 @@
   $('#create').onclick = createTest;
   $('#createSuite').onclick = createSuite;
   $('#list').onclick = async e => {
+    const toggle = e.target.closest('[data-toggle]');
+    const edit = e.target.closest('[data-edit]');
+    const save = e.target.closest('[data-save-edit]');
+    const cancel = e.target.closest('[data-cancel-edit]');
     const run = e.target.closest('[data-run]'), del = e.target.closest('[data-del]');
-    if (run) runTest(run.dataset.run);
+    if (toggle) {
+      const id = toggle.dataset.toggle;
+      if (expandedTests.has(id)) expandedTests.delete(id);
+      else expandedTests.add(id);
+      render();
+      return;
+    }
+    if (edit) {
+      const id = edit.dataset.edit;
+      const test = tests.find(item => item.id === id);
+      editDrafts[id] = { name: test.name, prompts: test.steps.join('\n') };
+      editingTests.add(id);
+      expandedTests.add(id);
+      render();
+      return;
+    }
+    if (save) { saveTest(save.dataset.saveEdit); return; }
+    if (cancel) {
+      const id = cancel.dataset.cancelEdit;
+      editingTests.delete(id);
+      expandedTests.delete(id);
+      delete editDrafts[id];
+      render();
+      return;
+    }
+    if (run) { runTest(run.dataset.run); return; }
     if (del && confirm('Delete this test case?')) {
-      await api(`/api/tests/${del.dataset.del}`, { method: 'DELETE' });
-      delete runs[del.dataset.del];
+      const id = del.dataset.del;
+      await api(`/api/tests/${id}`, { method: 'DELETE' });
+      delete runs[id];
+      delete editDrafts[id];
+      editingTests.delete(id);
+      expandedTests.delete(id);
+      selectedTests.delete(id);
       load();
     }
+  };
+  $('#list').oninput = e => {
+    const name = e.target.closest('[data-edit-name]');
+    const steps = e.target.closest('[data-edit-steps]');
+    if (name) editDrafts[name.dataset.editName].name = name.value;
+    if (steps) editDrafts[steps.dataset.editSteps].prompts = steps.value;
   };
   $('#list').onchange = e => {
     const select = e.target.closest('[data-select]');
